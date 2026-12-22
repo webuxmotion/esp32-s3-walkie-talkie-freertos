@@ -1,0 +1,26 @@
+# PlatformIO build artifacts and downloaded packages
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+
+# VS Code (keep shared settings/extensions optional)
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Serial monitor logs (from log2file filter)
+logs/
+*.log
+
+# Local secrets / keys (e.g., radio encryption keys)
+include/secrets.h
+secrets.h
+*.env

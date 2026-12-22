@@ -1,0 +1,243 @@
+# Покроковий план навчання: цифрова рація на ESP32-S3 з FreeRTOS
+
+Цей файл можна вставити на початку нового чату, щоб одразу продовжити з поточного стану або пройти з самого початку покрокову розробку цифрової рації на ESP32-S3.
+
+## 1. Апаратна платформа та середовище (macOS + PlatformIO)
+
+- **Мікроконтролер:** ESP32-S3 (QFN56, rev v0.2), 240 МГц, 2 ядра (`Core 0` і `Core 1`)
+- **Пам'ять на платі:** 16 МБ Flash, 8 МБ вбудованої Octal PSRAM (`AP_3v3`, профіль `qio_opi`)
+- **Порт на macOS:** `/dev/cu.usbmodem5CF91743051` (робочий вивід `Serial` іде через апаратний `UART0`, тому в `build_flags` потрібно `ARDUINO_USB_CDC_ON_BOOT=0`; якщо переставити кабель у нативний порт `USB`/`OTG`, тоді `ARDUINO_USB_CDC_ON_BOOT=1`)
+- **Шлях до PlatformIO CLI на macOS:** `~/.platformio/penv/bin/pio`
+- **Фреймворк:** Arduino (`platform = espressif32`, `framework = arduino`) — FreeRTOS (двоядерна SMP-версія) уже вбудована в SDK `ESP-IDF`, окремо в `lib_deps` її ставити не потрібно
+- **Тека проєкту:** `~/esp32-s3-walkie-talkie-freertos`
+- **Структура проєкту:**
+  - `.gitignore`
+  - `platformio.ini`
+  - `src/main.cpp`
+- **Поточний статус:** проєкт і `.gitignore` створено, базовий `Hello World` успішно скомпільовано й перевірено в моніторі порту (`115200`). Наступний крок — замінити `Hello World` у `src/main.cpp` на код Етапу 1 (та за потреби перевірити стабільність USB-живлення, якщо повторюється `rst:0x1 (POWERON)`).
+
+### Корисні команди PlatformIO для macOS
+
+- Створити теку проєкту разом із `src`:
+  `mkdir -p ~/esp32-s3-walkie-talkie-freertos/src`
+  (`-p` створює проміжні батьківські теки і не видає помилки, якщо тека вже існує.)
+- Додати `pio` у `PATH` для `zsh`:
+  `echo 'export PATH="$HOME/.platformio/penv/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+- Зібрати й прошити + відкрити монітор порту:
+  `~/.platformio/penv/bin/pio run --target upload && ~/.platformio/penv/bin/pio device monitor`
+- Повністю стерти flash-пам'ять:
+  `~/.platformio/penv/bin/pio run --target erase`
+- Завантажити образ файлової системи з `data/`:
+  `~/.platformio/penv/bin/pio run --target uploadfs`
+
+### Робочий `platformio.ini`
+
+```ini
+[env:esp32-s3-devkitc-1]
+platform = espressif32
+board = esp32-s3-devkitc-1
+framework = arduino
+
+board_build.arduino.memory_type = qio_opi
+board_build.flash_mode = qio
+board_build.psram_type = opi
+board_upload.flash_size = 16MB
+board_upload.maximum_size = 16777216
+board_build.partitions = default_16MB.csv
+
+monitor_speed = 115200
+monitor_rts = 0
+monitor_dtr = 0
+upload_speed = 115200
+build_flags =
+  -D ARDUINO_USB_MODE=1
+  -D ARDUINO_USB_CDC_ON_BOOT=0
+```
+
+### `.gitignore`
+
+```gitignore
+# PlatformIO build artifacts and downloaded packages
+.pio/
+.pioenvs/
+.piolibdeps/
+.clang_complete
+.gcc-flags.json
+
+# VS Code (keep shared settings/extensions optional)
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# macOS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Serial monitor logs (from log2file filter)
+logs/
+*.log
+
+# Local secrets / keys (e.g., radio encryption keys)
+include/secrets.h
+secrets.h
+*.env
+```
+
+## 2. Архітектура FreeRTOS на двох ядрах
+
+- **`audioTask` (`Core 1`, пріоритет `5`, стек `8192` байт):** робота з I2S (мікрофон і підсилювач, наприклад `MAX98357A`), кодування та декодування Codec2. У режимі `TX` тримає рівний період `40 мс` через `vTaskDelayUntil`.
+- **`radioTask` (`Core 1`, пріоритет `4`, стек `4096` байт):** єдиний власник SPI-шини радіомодуля, пакування кількох кадрів у пакет, реакція на `DIO1` через `xTaskNotifyFromISR`.
+- **`uiTask` (`Core 0`, пріоритет `2`, стек `4096` байт):** кнопка `PTT` з антибрязкотом (`25 мс`, тимчасово `GPIO_NUM_0` — кнопка `BOOT`), дисплей, індикація стану та RSSI.
+- **Синхронізація та обмін даними:**
+  - `EventGroupHandle_t radioEvents` з бітом `BIT_TX_ACTIVE` (`1 << 0`) для перемикання `RX` / `TX`.
+  - `QueueHandle_t txQueue` і `rxQueue` (по `8` елементів `VoiceFrame`, де `seq` має тип `uint16_t`, а `data` — `6` байт).
+  - При відпусканні `PTT` черга `txQueue` очищається через `xQueueReset(txQueue)`.
+  - Задача `loop()` завершується через `vTaskDelete(nullptr)`.
+- **Ключові теми FreeRTOS для закріплення на практиці:**
+  1. Задачі (`xTaskCreatePinnedToCore`), пріоритети та запас стеку (`uxTaskGetStackHighWaterMark`).
+  2. Різниця між `vTaskDelay` і `vTaskDelayUntil`.
+  3. Черги (`Queue`) і кільцеві буфери.
+  4. `EventGroup` і сповіщення `xTaskNotify` / `xTaskNotifyFromISR`.
+  5. М'ютекси (`SemaphoreHandle_t`) для спільних шин і ресурсів (`Serial`, SPI).
+
+## 3. Дорожня карта покрокового навчання (5 етапів)
+
+1. **Етап 1 — Каркас FreeRTOS і програмний loopback (без радіо й аудіо).**
+   - Замінити тестовий `Hello World` у `~/esp32-s3-walkie-talkie-freertos/src/main.cpp` на код Етапу 1 нижче.
+   - Розібрати роботу `uiTask`, `audioTask`, `radioTask`, черг `txQueue` / `rxQueue`, `radioEvents` і `vTaskDelayUntil`.
+   - Перевірити в моніторі порту (`115200`), що при затисканні `BOOT` (`GPIO 0`) вмикається `TX` і кожні `40 мс` проходять 6-байтні тестові кадри (`0xA5`) через `Loopback TX->RX`, а при відпусканні повертається `RX`.
+2. **Етап 2 — Підключення I2S-мікрофона та підсилювача (`MAX98357A`).**
+   - Налаштувати I2S на `8000 Гц`, `16 біт`, моно (`pcm_s16le`).
+   - Перевірити наскрізну передачу звуку через черги FreeRTOS.
+3. **Етап 3 — Стиснення голосу через Codec2.**
+   - Додати кодування й декодування Codec2 (режим `1200` біт/с: `320` семплів `int16_t` за `40 мс` стискаються у `6` байт).
+   - Перевірити якість мовлення на локальному loopback.
+4. **Етап 4 — Реальний радіоканал (LoRa через SPI).**
+   - Замінити loopback у `radioTask` на обмін із LoRa-модулем.
+   - Пакувати кілька кадрів Codec2 в один радіопакет для економії ефірного часу та обробляти `DIO1` через `xTaskNotifyFromISR`.
+5. **Етап 5 — Шифрування та інтерфейс.**
+   - Додати потокове шифрування корисного навантаження (AES-CTR або ChaCha20 з лічильником пакетів, ключі тримати в `include/secrets.h`, який уже додано в `.gitignore`).
+   - Вивести стан (`RX`/`TX`), рівень сигналу (`RSSI`) і заряд батареї на дисплей у `uiTask`.
+
+## 4. Стартовий код Етапу 1 (`src/main.cpp`)
+
+```cpp
+#include <Arduino.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/event_groups.h>
+
+static constexpr gpio_num_t PTT_PIN = GPIO_NUM_0;
+
+static constexpr size_t FRAME_BYTES = 6;
+static constexpr TickType_t FRAME_PERIOD = pdMS_TO_TICKS(40);
+
+struct VoiceFrame {
+  uint16_t seq;
+  uint8_t data[FRAME_BYTES];
+};
+
+static EventGroupHandle_t radioEvents;
+static constexpr EventBits_t BIT_TX_ACTIVE = (1 << 0);
+
+static QueueHandle_t txQueue;
+static QueueHandle_t rxQueue;
+
+void uiTask(void* param) {
+  pinMode(PTT_PIN, INPUT_PULLUP);
+
+  bool lastRaw = false;
+  bool stableTx = false;
+  TickType_t lastChange = xTaskGetTickCount();
+  const TickType_t debounceTicks = pdMS_TO_TICKS(25);
+
+  for (;;) {
+    bool rawPressed = (digitalRead(PTT_PIN) == LOW);
+    TickType_t now = xTaskGetTickCount();
+
+    if (rawPressed != lastRaw) {
+      lastRaw = rawPressed;
+      lastChange = now;
+    }
+
+    if ((now - lastChange) >= debounceTicks && rawPressed != stableTx) {
+      stableTx = rawPressed;
+      if (stableTx) {
+        xEventGroupSetBits(radioEvents, BIT_TX_ACTIVE);
+        Serial.println("[UI] Mode -> TX");
+      } else {
+        xEventGroupClearBits(radioEvents, BIT_TX_ACTIVE);
+        xQueueReset(txQueue);
+        Serial.println("[UI] Mode -> RX");
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+void audioTask(void* param) {
+  uint16_t txSeq = 0;
+  TickType_t lastWake = xTaskGetTickCount();
+
+  for (;;) {
+    bool isTx = (xEventGroupGetBits(radioEvents) & BIT_TX_ACTIVE) != 0;
+
+    if (isTx) {
+      VoiceFrame frame{};
+      frame.seq = txSeq++;
+      memset(frame.data, 0xA5, FRAME_BYTES);
+
+      if (xQueueSend(txQueue, &frame, 0) != pdTRUE) {
+        Serial.println("[AUDIO] TX queue full, frame dropped");
+      }
+      vTaskDelayUntil(&lastWake, FRAME_PERIOD);
+    } else {
+      VoiceFrame rxFrame{};
+      if (xQueueReceive(rxQueue, &rxFrame, FRAME_PERIOD) == pdTRUE) {
+        Serial.printf("[AUDIO] Play RX frame #%u\n", rxFrame.seq);
+      }
+      lastWake = xTaskGetTickCount();
+    }
+  }
+}
+
+void radioTask(void* param) {
+  VoiceFrame frame{};
+
+  for (;;) {
+    if (xQueueReceive(txQueue, &frame, pdMS_TO_TICKS(20)) == pdTRUE) {
+      Serial.printf("[RADIO] Loopback TX->RX frame #%u\n", frame.seq);
+      xQueueSend(rxQueue, &frame, 0);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(300);
+
+  radioEvents = xEventGroupCreate();
+  txQueue = xQueueCreate(8, sizeof(VoiceFrame));
+  rxQueue = xQueueCreate(8, sizeof(VoiceFrame));
+
+  configASSERT(radioEvents && txQueue && rxQueue);
+
+  xTaskCreatePinnedToCore(uiTask, "uiTask", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(radioTask, "radioTask", 4096, nullptr, 4, nullptr, 1);
+  xTaskCreatePinnedToCore(audioTask, "audioTask", 8192, nullptr, 5, nullptr, 1);
+
+  Serial.println("[SYS] Walkie-talkie FreeRTOS skeleton ready");
+}
+
+void loop() {
+  vTaskDelete(nullptr);
+}
+```
+
+## 5. Промпт для початку нового чату
+
+> Ми крок за кроком будуємо проєкт цифрової рації `esp32-s3-walkie-talkie-freertos` на ESP32-S3 (16 МБ Flash, 8 МБ Octal PSRAM, macOS, PlatformIO CLI `~/.platformio/penv/bin/pio`, Arduino framework, `ARDUINO_USB_CDC_ON_BOOT=0`) з використанням вбудованої FreeRTOS. Тека проєкту, `.gitignore` та робочий `platformio.ini` уже створені, `Hello World` перевірено. Веди мене по одному кроку за раз, починаючи з Етапу 1 (заливка, перевірка та розбір коду каркасу), перевіряючи кожен етап перед переходом до наступного.
